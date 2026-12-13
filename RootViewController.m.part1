@@ -1,0 +1,936 @@
+#import "RootViewController.h"
+#import <QuartzCore/QuartzCore.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+
+static NSString * const kStoreKeyV1 = @"ffmpeg_operations_v1";
+static NSString * const kStoreKeyV2 = @"ffmpeg_operations_pages_v2";
+static NSString * const kStoreKeyV3 = @"ffmpeg_tabs_v3";
+static NSString * const kLastPageKey = @"ffmpeg_notes_last_page";
+static NSString * const kLastTabKey = @"ffmpeg_notes_last_tab";
+static NSString * const kSyncBookmarkKey = @"ffmpeg_sync_bookmark";
+static NSString * const kSyncIsFolderKey = @"ffmpeg_sync_is_folder";
+static NSString * const kUpdatedAtKey = @"ffmpeg_tabs_updated_at";
+static NSString * const kSyncFileName = @"FFmpegNotes.json";
+static NSString * const kRecoveredV2Key = @"ffmpeg_recovered_from_v2";
+static const CGFloat kCardHeight = 143.0;
+static const CGFloat kCodeHeight = 80.0;
+static const CGFloat kTabBarHeight = 60.0;
+
+@interface RootViewController () <UITextFieldDelegate, UITextViewDelegate, UIContextMenuInteractionDelegate, UIDocumentPickerDelegate, UIGestureRecognizerDelegate, UIScrollViewDelegate>
+@property (strong, nonatomic) UIScrollView *scrollView;
+@property (strong, nonatomic) UIView *tabBar;
+@property (strong, nonatomic) UIScrollView *tabScroll;
+@property (strong, nonatomic) UIVisualEffectView *glassContainer;
+@property (strong, nonatomic) UIVisualEffectView *capsuleGlass;
+@property (strong, nonatomic) UIVisualEffectView *pillGlass;
+@property (assign, nonatomic) BOOL pillAnimating;
+@property (strong, nonatomic) NSMutableArray<NSMutableDictionary *> *tabs;
+@property (assign, nonatomic) NSInteger tab;
+@property (assign, nonatomic) CGFloat lastWidth;
+@property (assign, nonatomic) BOOL keyboardUp;
+@property (assign, nonatomic) BOOL applyingRemote;
+@property (assign, nonatomic) BOOL dataLoaded;
+@property (strong, nonatomic) NSError *lastBookmarkError;
+@property (assign, nonatomic) NSInteger syncPickerMode; // 1 = export, 2 = import
+@property (assign, nonatomic) BOOL didInitialPull;
+@property (strong, nonatomic) dispatch_queue_t syncQueue;
+@property (strong, nonatomic) NSMutableArray<UIView *> *cardViews;
+@property (weak, nonatomic) UIView *draggingCard;
+@property (assign, nonatomic) NSInteger draggingIndex;
+@property (assign, nonatomic) CGFloat dragGrabOffsetY;
+@property (assign, nonatomic) CGPoint dragTouchInView;
+@property (strong, nonatomic) NSTimer *dragScrollTimer;
+@end
+
+@implementation RootViewController
+
+- (UIColor *)pageBackgroundColor {
+    if (@available(iOS 13.0, *)) {
+        return [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull tc) {
+            if (tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
+                return [UIColor colorWithRed:0.106 green:0.114 blue:0.098 alpha:1.0];
+            }
+            return [UIColor colorWithRed:0.949 green:0.949 blue:0.969 alpha:1.0]; // #F2F2F7, Safari-style (v2.9, matched to iPass)
+        }];
+    }
+    return [UIColor colorWithRed:0.949 green:0.949 blue:0.969 alpha:1.0];
+}
+
+- (UIColor *)tabBarBackgroundColor {
+    // transparent now; the white capsule inside carries the bar (v2.9, matched to iPass)
+    return [UIColor clearColor];
+}
+
+- (UIColor *)copyGreenColor {
+    return [UIColor colorWithRed:0.082 green:0.451 blue:0.278 alpha:1.0]; // #157347
+}
+
+- (UIColor *)capsuleColor {
+    if (@available(iOS 13.0, *)) {
+        return [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull tc) {
+            if (tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
+                return [UIColor colorWithRed:0.16 green:0.16 blue:0.17 alpha:1.0];
+            }
+            return [UIColor whiteColor];
+        }];
+    }
+    return [UIColor whiteColor];
+}
+
+- (UIColor *)selectedTabPillColor {
+    if (@available(iOS 13.0, *)) {
+        return [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull tc) {
+            if (tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
+                return [UIColor colorWithWhite:1.0 alpha:0.14];
+            }
+            return [UIColor colorWithRed:0.890 green:0.890 blue:0.902 alpha:1.0]; // #E3E3E6
+        }];
+    }
+    return [UIColor colorWithRed:0.890 green:0.890 blue:0.902 alpha:1.0];
+}
+
+
+#pragma mark - Liquid Glass (v3.4)
+
+// Native glass via runtime reflection: UIGlassEffect / UIGlassContainerEffect
+// exist on iOS 26+ (cloud build uses the official SDK so they render natively);
+// older systems fall back to ultra-thin material. No fake tint/border/highlight
+// is layered on top — that kills the refraction (TextMark v5.16 lesson).
+- (UIVisualEffectView *)glassViewWithRadius:(CGFloat)radius interactive:(BOOL)interactive {
+    UIVisualEffect *effect = nil;
+    Class glassCls = NSClassFromString(@"UIGlassEffect");
+    if (glassCls && !UIAccessibilityIsReduceTransparencyEnabled()) {
+        id glass = [[glassCls alloc] init];
+        [glass setValue:@0 forKey:@"style"]; // 0 = regular
+        [glass setValue:@(interactive) forKey:@"interactive"];
+        [glass setValue:[UIColor colorWithWhite:1 alpha:0.06] forKey:@"tintColor"];
+        effect = glass;
+    } else if (UIAccessibilityIsReduceTransparencyEnabled()) {
+        UIVisualEffectView *solid = [[UIVisualEffectView alloc] initWithEffect:nil];
+        solid.backgroundColor = [self capsuleColor];
+        solid.layer.cornerRadius = radius;
+        solid.layer.cornerCurve = kCACornerCurveContinuous;
+        solid.clipsToBounds = YES;
+        return solid;
+    } else {
+        effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+    }
+    UIVisualEffectView *v = [[UIVisualEffectView alloc] initWithEffect:effect];
+    v.layer.cornerRadius = radius;
+    v.layer.cornerCurve = kCACornerCurveContinuous;
+    v.clipsToBounds = YES;
+    v.userInteractionEnabled = NO;
+    return v;
+}
+
+- (UIVisualEffectView *)glassContainerViewWithRadius:(CGFloat)radius {
+    Class containerCls = NSClassFromString(@"UIGlassContainerEffect");
+    UIVisualEffect *effect = nil;
+    if (containerCls && !UIAccessibilityIsReduceTransparencyEnabled()) {
+        id container = [[containerCls alloc] init];
+        [container setValue:@16.0 forKey:@"spacing"]; // merge distance for capsule + pill
+        effect = container;
+    }
+    UIVisualEffectView *v = [[UIVisualEffectView alloc] initWithEffect:effect];
+    v.layer.cornerRadius = radius;
+    v.layer.cornerCurve = kCACornerCurveContinuous;
+    v.clipsToBounds = YES;
+    v.userInteractionEnabled = NO;
+    // weak shadow only; the glass edge itself carries the shape
+    v.layer.shadowColor = [UIColor blackColor].CGColor;
+    v.layer.shadowOpacity = 0.08;
+    v.layer.shadowRadius = 8;
+    v.layer.shadowOffset = CGSizeMake(0, 2);
+    return v;
+}
+
+// Pill lives in the glass container (so it morphs/fuses with the capsule);
+// its frame tracks the selected tab button's visible position.
+- (void)updatePillFrameAnimated:(BOOL)animated {
+    if (!self.pillGlass) { return; }
+    UIButton *selectedBtn = nil;
+    for (UIView *sub in self.tabScroll.subviews) {
+        if ([sub isKindOfClass:[UIButton class]] && sub.tag == self.tab) { selectedBtn = (UIButton *)sub; break; }
+    }
+    if (!selectedBtn) { self.pillGlass.hidden = YES; return; }
+    self.pillGlass.hidden = NO;
+    CGRect f = selectedBtn.frame;
+    f.origin.x -= self.tabScroll.contentOffset.x;
+    self.pillGlass.layer.cornerRadius = f.size.height / 2.0;
+    if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
+        self.pillAnimating = YES;
+        [UIView animateWithDuration:0.45
+                              delay:0
+             usingSpringWithDamping:0.82
+              initialSpringVelocity:0.6
+                            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                         animations:^{ self.pillGlass.frame = f; }
+                         completion:^(BOOL finished) { self.pillAnimating = NO; [self updatePillFrameAnimated:NO]; }];
+    } else {
+        self.pillGlass.frame = f;
+    }
+}
+
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (scrollView == self.tabScroll && !self.pillAnimating) {
+        [self updatePillFrameAnimated:NO];
+    }
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"FFmpeg 快捷操作";
+    self.view.backgroundColor = [self pageBackgroundColor];
+
+    [self loadTabs];
+
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                             target:self
+                             action:@selector(onAdd)];
+
+    // sync feature removed in v2.8 at the user's request: no sync button,
+    // no file import/export, no "open in" handling. The sync code below is
+    // disconnected and unreachable; local tabs data is untouched.
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onAppBecameActive)
+                                                 name:UIApplicationDidBecomeActiveNotification
+                                               object:nil];
+
+    // ---- top tab bar (Telegram-folder style) ----
+    self.tabBar = [[UIView alloc] init];
+    self.tabBar.backgroundColor = [self tabBarBackgroundColor];
+    [self.view addSubview:self.tabBar];
+
+    UIView *hairline = [[UIView alloc] init];
+    hairline.backgroundColor = [UIColor separatorColor];
+    hairline.tag = 7001;
+    hairline.hidden = YES;
+    [self.tabBar addSubview:hairline];
+
+    // Liquid Glass capsule carrying the tabs (v3.4): container + capsule
+    // glass + selection pill glass morph together natively on iOS 26+.
+    // Tabs are user-created/dynamic, so no UITabBar — scrolling capsule stays.
+    self.glassContainer = [self glassContainerViewWithRadius:(kTabBarHeight - 14) / 2.0];
+    [self.tabBar addSubview:self.glassContainer];
+    self.capsuleGlass = [self glassViewWithRadius:(kTabBarHeight - 14) / 2.0 interactive:YES];
+    [self.glassContainer.contentView addSubview:self.capsuleGlass];
+    self.pillGlass = [self glassViewWithRadius:17 interactive:YES];
+    [self.glassContainer.contentView addSubview:self.pillGlass];
+
+    self.tabScroll = [[UIScrollView alloc] init];
+    self.tabScroll.clipsToBounds = YES;
+    self.tabScroll.showsHorizontalScrollIndicator = NO;
+    self.tabScroll.showsVerticalScrollIndicator = NO;
+    self.tabScroll.alwaysBounceHorizontal = YES;
+    self.tabScroll.delegate = self;
+    self.tabScroll.backgroundColor = [UIColor clearColor];
+    [self.tabBar addSubview:self.tabScroll];
+
+    // no visible "+ 新标签" button (removed v3.1): creating a tab lives in
+    // the long-press menu on any tab — and, since v3.2, long-pressing the
+    // bar's blank area pops the same entry up too
+    UILongPressGestureRecognizer *barLong = [[UILongPressGestureRecognizer alloc] initWithTarget:self
+                                                                                          action:@selector(onTabBarLongPress:)];
+    barLong.minimumPressDuration = 0.4;
+    barLong.delegate = self;
+    [self.tabBar addGestureRecognizer:barLong];
+
+    // ---- main list ----
+    self.scrollView = [[UIScrollView alloc] init];
+    self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    self.scrollView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    self.scrollView.alwaysBounceVertical = YES;
+    [self.view addSubview:self.scrollView];
+
+    // ---- keyboard ----
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(keyboardWillShow:)
+                                                 name:UIKeyboardWillShowNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(keyboardWillHide:)
+                                                 name:UIKeyboardWillHideNotification
+                                               object:nil];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat w = self.view.bounds.size.width;
+    CGFloat h = self.view.bounds.size.height;
+    CGFloat top = 0;
+    if (@available(iOS 11.0, *)) {
+        top = self.view.safeAreaInsets.top;
+    }
+
+    self.tabBar.frame = CGRectMake(0, top, w, kTabBarHeight);
+    CGRect capsuleFrame = CGRectMake(12, 7, w - 24, kTabBarHeight - 14);
+    self.glassContainer.frame = capsuleFrame;
+    self.glassContainer.layer.cornerRadius = capsuleFrame.size.height / 2.0;
+    self.capsuleGlass.frame = self.glassContainer.bounds;
+    self.capsuleGlass.layer.cornerRadius = capsuleFrame.size.height / 2.0;
+    self.tabScroll.frame = capsuleFrame;
+    self.tabScroll.layer.cornerRadius = capsuleFrame.size.height / 2.0;
+    UIView *hairline = [self.tabBar viewWithTag:7001];
+    hairline.frame = CGRectMake(0, kTabBarHeight - 0.5, w, 0.5);
+
+    // list extends under the glass capsule; inset keeps the first card clear
+    // at rest while scrolling content peeks through the glass (HIG layering)
+    self.scrollView.frame = CGRectMake(0, top, w, h - top);
+    if (!self.keyboardUp) {
+        CGFloat bottomSafe = 0;
+        if (@available(iOS 11.0, *)) { bottomSafe = self.view.safeAreaInsets.bottom; }
+        UIEdgeInsets insets = UIEdgeInsetsMake(kTabBarHeight, 0, 18.0 + bottomSafe, 0);
+        self.scrollView.contentInset = insets;
+        self.scrollView.scrollIndicatorInsets = insets;
+    }
+    [self.view bringSubviewToFront:self.tabBar];
+
+    if (fabs(w - self.lastWidth) > 0.5) {
+        self.lastWidth = w;
+        [self rebuildTabs];
+        [self rebuildCards];
+    }
+}
+
+#pragma mark - Data (tabs v3, migrated from pages v2 / flat v1)
+
+- (NSMutableDictionary *)sanitizedItem:(id)entry {
+    if (![entry isKindOfClass:[NSDictionary class]]) { return nil; }
+    NSMutableDictionary *d = [entry mutableCopy];
+    if (![d[@"name"] isKindOfClass:[NSString class]]) d[@"name"] = @"";
+    if (![d[@"code"] isKindOfClass:[NSString class]]) d[@"code"] = @"";
+    return d;
+}
+
+- (NSMutableDictionary *)makeTabWithName:(NSString *)name items:(NSMutableArray *)items {
+    return [@{@"name": name ?: @"", @"items": items ?: [NSMutableArray array]} mutableCopy];
+}
+
+- (void)loadTabs {
+    self.tabs = [NSMutableArray array];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+
+    NSArray *savedTabs = [defaults arrayForKey:kStoreKeyV3];
+    if ([savedTabs isKindOfClass:[NSArray class]] && savedTabs.count > 0) {
+        for (id tabEntry in savedTabs) {
+            if (![tabEntry isKindOfClass:[NSDictionary class]]) { continue; }
+            NSString *name = [tabEntry[@"name"] isKindOfClass:[NSString class]] ? tabEntry[@"name"] : @"";
+            NSMutableArray *items = [NSMutableArray array];
+            if ([tabEntry[@"items"] isKindOfClass:[NSArray class]]) {
+                for (id entry in tabEntry[@"items"]) {
+                    NSMutableDictionary *d = [self sanitizedItem:entry];
+                    if (d) { [items addObject:d]; }
+                }
+            }
+            [self.tabs addObject:[self makeTabWithName:name items:items]];
+        }
+    } else {
+        NSArray *savedPages = [defaults arrayForKey:kStoreKeyV2];
+        if ([savedPages isKindOfClass:[NSArray class]] && savedPages.count > 0) {
+            // each old page becomes a tab named 第N页; the user can rename it
+            NSInteger n = 1;
+            for (id pageEntry in savedPages) {
+                if (![pageEntry isKindOfClass:[NSArray class]]) { continue; }
+                NSMutableArray *items = [NSMutableArray array];
+                for (id entry in pageEntry) {
+                    NSMutableDictionary *d = [self sanitizedItem:entry];
+                    if (d) { [items addObject:d]; }
+                }
+                NSString *name = [NSString stringWithFormat:@"第%ld页", (long)n++];
+                [self.tabs addObject:[self makeTabWithName:name items:items]];
+            }
+        } else {
+            // oldest flat list: everything into one tab
+            NSMutableArray *items = [NSMutableArray array];
+            NSArray *savedFlat = [defaults arrayForKey:kStoreKeyV1];
+            for (id entry in savedFlat) {
+                NSMutableDictionary *d = [self sanitizedItem:entry];
+                if (d) { [items addObject:d]; }
+            }
+            [self.tabs addObject:[self makeTabWithName:@"常用" items:items]];
+        }
+        [self saveTabs];
+    }
+
+    // one-time disaster recovery: if the current tabs are completely empty
+    // (e.g. an empty sync file overwrote them) but the pre-tabs v2 pages still
+    // hold operations, restore from those pages once
+    if ([self totalItemCountInTabs:self.tabs] == 0 && ![defaults boolForKey:kRecoveredV2Key]) {
+        NSArray *savedPages = [defaults arrayForKey:kStoreKeyV2];
+        NSInteger v2Total = 0;
+        if ([savedPages isKindOfClass:[NSArray class]]) {
+            for (id pageEntry in savedPages) {
+                if ([pageEntry isKindOfClass:[NSArray class]]) { v2Total += (NSInteger)[(NSArray *)pageEntry count]; }
+            }
+        }
+        if (v2Total > 0) {
+            NSMutableArray *restored = [NSMutableArray array];
+            NSInteger n = 1;
+            for (id pageEntry in savedPages) {
+                if (![pageEntry isKindOfClass:[NSArray class]]) { continue; }
+                NSMutableArray *items = [NSMutableArray array];
+                for (id entry in pageEntry) {
+                    NSMutableDictionary *d = [self sanitizedItem:entry];
+                    if (d) { [items addObject:d]; }
+                }
+                [restored addObject:[self makeTabWithName:[NSString stringWithFormat:@"第%ld页", (long)n++] items:items]];
+            }
+            if (restored.count > 0) {
+                self.tabs = restored;
+                [defaults setBool:YES forKey:kRecoveredV2Key];
+                [self saveTabs];
+            }
+        }
+    }
+
+    if (self.tabs.count == 0) {
+        [self.tabs addObject:[self makeTabWithName:@"常用" items:[NSMutableArray array]]];
+        [self saveTabs];
+    }
+
+    NSInteger last = [defaults integerForKey:kLastTabKey];
+    if (![defaults objectForKey:kLastTabKey]) {
+        last = [defaults integerForKey:kLastPageKey];
+    }
+    self.tab = MAX(0, MIN(last, (NSInteger)self.tabs.count - 1));
+    self.dataLoaded = YES;
+}
+
+- (NSInteger)totalItemCountInTabs:(NSArray *)tabs {
+    NSInteger total = 0;
+    for (id tabEntry in tabs) {
+        if ([tabEntry isKindOfClass:[NSDictionary class]] && [tabEntry[@"items"] isKindOfClass:[NSArray class]]) {
+            total += (NSInteger)[tabEntry[@"items"] count];
+        }
+    }
+    return total;
+}
+
+- (void)saveTabs {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setObject:self.tabs forKey:kStoreKeyV3];
+    // only stamp a sync time once real data is loaded and changed by the user;
+    // a fresh install must not claim "now" or it would outrank the other phone's file
+    if (!self.applyingRemote && self.dataLoaded) {
+        [defaults setDouble:[[NSDate date] timeIntervalSince1970] forKey:kUpdatedAtKey];
+    }
+}
+
+- (double)localUpdatedAt {
+    return [[NSUserDefaults standardUserDefaults] doubleForKey:kUpdatedAtKey];
+}
+
+- (void)saveLastTab {
+    [[NSUserDefaults standardUserDefaults] setInteger:self.tab forKey:kLastTabKey];
+}
+
+- (NSMutableArray<NSMutableDictionary *> *)currentItems {
+    if (self.tab < 0 || self.tab >= (NSInteger)self.tabs.count) {
+        return [NSMutableArray array];
+    }
+    NSMutableArray *items = self.tabs[self.tab][@"items"];
+    if (![items isKindOfClass:[NSMutableArray class]]) {
+        items = [items mutableCopy];
+        self.tabs[self.tab][@"items"] = items;
+    }
+    return items;
+}
+
+- (NSString *)tabNameAtIndex:(NSInteger)index {
+    NSString *name = self.tabs[index][@"name"];
+    return name.length > 0 ? name : @"未命名";
+}
+
+#pragma mark - iCloud Drive file sync
+
+- (BOOL)syncConfigured {
+    return [[NSUserDefaults standardUserDefaults] dataForKey:kSyncBookmarkKey] != nil;
+}
+
+- (void)refreshSyncButton {
+    UIBarButtonItem *btn = [[UIBarButtonItem alloc] initWithTitle:@"同步"
+                                                            style:UIBarButtonItemStylePlain
+                                                           target:self
+                                                           action:@selector(onSyncTap)];
+    btn.tintColor = [self copyGreenColor];
+    self.navigationItem.leftBarButtonItem = btn;
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    self.didInitialPull = YES;
+}
+
+- (void)onAppBecameActive {
+    // sync is manual since v2.6 (iOS revokes stored file access for
+    // re-signed apps), so nothing happens automatically here
+}
+
+- (void)showSyncMessage:(NSString *)message {
+    [self presentSyncMessage:message attempts:0];
+}
+
+- (void)presentSyncMessage:(NSString *)message attempts:(NSInteger)attempts {
+    // never present on top of a view controller that is still dismissing
+    // (e.g. the document picker right after a folder was picked)
+    if (self.presentedViewController && attempts < 6) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self presentSyncMessage:message attempts:attempts + 1];
+        });
+        return;
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"iCloud Drive 同步"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)onSyncTap {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"手动同步"
+                                                                   message:@"在一台手机导出成 FFmpegNotes.json（存 iCloud 云盘或隔空投送都行），另一台手机再导入。每次当场选文件、当场读写，不保存通行证——自签 App 重装后系统会作废存下的文件权限，自动同步在这种环境下靠不住。"
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"发送数据（隔空投送 / 分享）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self presentSyncShareSheet];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"导出本机数据（存成文件）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self presentSyncExportPicker];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"从文件导入数据" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self presentSyncOpenFilePicker];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.barButtonItem = self.navigationItem.leftBarButtonItem;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (NSData *)currentSyncPayloadData {
+    if ([self localUpdatedAt] <= 0) {
+        [[NSUserDefaults standardUserDefaults] setDouble:[[NSDate date] timeIntervalSince1970] forKey:kUpdatedAtKey];
+    }
+    double stamp = [self localUpdatedAt];
+    NSData *tabsData = [NSJSONSerialization dataWithJSONObject:self.tabs options:0 error:nil];
+    NSArray *tabsSnapshot = tabsData ? [NSJSONSerialization JSONObjectWithData:tabsData options:0 error:nil] : @[];
+    NSDictionary *payload = @{@"format": @3, @"updatedAt": @(stamp), @"tabs": tabsSnapshot ?: @[]};
+    return [NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingPrettyPrinted error:nil];
+}
+
+// send the data file straight to the other phone via the share sheet
+// (AirDrop etc.); the receiving phone opens it in this app, which imports it
+- (void)presentSyncShareSheet {
+    NSData *data = [self currentSyncPayloadData];
+    if (!data) {
+        [self showSyncMessage:@"本机数据打包失败，先随便改动一条操作再试。"];
+        return;
+    }
+    NSURL *tempURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:kSyncFileName]];
+    [[NSFileManager defaultManager] removeItemAtURL:tempURL error:nil];
+    if (![data writeToURL:tempURL options:NSDataWritingAtomic error:nil]) {
+        [self showSyncMessage:@"临时同步文件写不出来，重启 App 再试。"];
+        return;
+    }
+    UIActivityViewController *activity = [[UIActivityViewController alloc] initWithActivityItems:@[tempURL] applicationActivities:nil];
+    activity.popoverPresentationController.barButtonItem = self.navigationItem.leftBarButtonItem;
+    [self presentViewController:activity animated:YES completion:nil];
+}
+
+- (void)presentSyncExportPicker {
+    // first device: export a fresh FFmpegNotes.json into iCloud Drive.
+    // The system save dialog ("存储") is unambiguous, unlike folder picking,
+    // where tapping a folder only navigates into it and "打开" can no-op.
+    NSData *data = [self currentSyncPayloadData];
+    if (!data) {
+        [self showSyncMessage:@"本机数据打包失败，先随便改动一条操作再试。"];
+        return;
+    }
+    NSURL *tempURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:kSyncFileName]];
+    [[NSFileManager defaultManager] removeItemAtURL:tempURL error:nil];
+    if (![data writeToURL:tempURL options:NSDataWritingAtomic error:nil]) {
+        [self showSyncMessage:@"临时同步文件写不出来，重启 App 再试。"];
+        return;
+    }
+    self.syncPickerMode = 1;
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc] initForExportingURLs:@[tempURL] asCopy:YES];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)presentSyncOpenFilePicker {
+    // second device (or re-link): pick the existing FFmpegNotes.json file itself
+    self.syncPickerMode = 2;
+    UTType *jsonType = [UTType typeWithIdentifier:@"public.json"];
+    UTType *dataType = [UTType typeWithIdentifier:@"public.data"];
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[jsonType, dataType] asCopy:NO];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *picked = urls.firstObject;
+    if (!picked) { return; }
+    if (self.syncPickerMode == 1) {
+        // export: the system has already copied our data file to the picked
+        // destination. No bookmark is stored any more: iOS hands re-signed
+        // apps a "you don't have permission" error when they try to reuse a
+        // saved file bookmark, which is what kept breaking automatic sync.
+        [self showSyncMessage:@"已把本机数据存到所选位置。\n另一台手机：打开 App → 同步 → 从文件导入数据 → 选这个 FFmpegNotes.json。"];
+        return;
+    }
+    [self importFromPickedURL:picked];
+}
+
+- (void)applyRemoteTabs:(NSMutableArray *)remoteTabs stamp:(double)stamp {
+    self.applyingRemote = YES;
+    self.tabs = remoteTabs;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setObject:self.tabs forKey:kStoreKeyV3];
+    [defaults setDouble:stamp forKey:kUpdatedAtKey];
+    self.applyingRemote = NO;
+    if (self.tab >= (NSInteger)self.tabs.count) {
+        self.tab = (NSInteger)self.tabs.count - 1;
+    }
+    [self saveLastTab];
+    [self rebuildTabs];
+    [self rebuildCards];
+}
+
+// manual import: read the file the user just picked (live picker access),
+// waiting a while if iCloud has not downloaded it to this device yet
+- (void)importFromPickedURL:(NSURL *)picked {
+    dispatch_async(self.syncQueue, ^{
+        BOOL scoped = [picked startAccessingSecurityScopedResource];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        BOOL exists = [fm fileExistsAtPath:picked.path];
+        if (!exists) {
+            [fm startDownloadingUbiquitousItemAtURL:picked error:nil];
+            for (NSInteger i = 0; i < 20 && !exists; i++) {
+                [NSThread sleepForTimeInterval:1.0];
+                exists = [fm fileExistsAtPath:picked.path];
+            }
+        }
+        if (!exists) {
+            if (scoped) { [picked stopAccessingSecurityScopedResource]; }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self showSyncMessage:@"文件还没下载到这台手机。先在「文件」App 里点一下那个 FFmpegNotes.json，等它下载完再导入一次；或者用隔空投送把文件发过来（本地文件不用等下载）。"];
+            });
+            return;
+        }
+        NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        NSError *coordError = nil;
+        __block NSData *data = nil;
+        __block NSError *readError = nil;
+        [coordinator coordinateReadingItemAtURL:picked options:0 error:&coordError byAccessor:^(NSURL * _Nonnull newURL) {
+            data = [NSData dataWithContentsOfURL:newURL options:0 error:&readError];
+        }];
+        if (scoped) { [picked stopAccessingSecurityScopedResource]; }
+        if (data && [picked.path containsString:@"/Inbox/"]) {
+            // our own copy delivered via "Open in": clean it up after reading
+            [fm removeItemAtURL:picked error:nil];
+        }
+        if (!data) {
+            NSError *err = readError ?: coordError;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self showSyncMessage:[NSString stringWithFormat:@"文件读不出来（%@）。", err.localizedDescription ?: @"未知错误"]];
+            });
+            return;
+        }
+        NSDictionary *payload = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSMutableArray *remoteTabs = nil;
+        double remoteStamp = 0;
+        if ([payload isKindOfClass:[NSDictionary class]]) {
+            remoteStamp = [payload[@"updatedAt"] doubleValue];
+            remoteTabs = [self sanitizedTabsFromArray:payload[@"tabs"]];
+        }
+        NSInteger remoteTotal = remoteTabs ? [self totalItemCountInTabs:remoteTabs] : 0;
+        if (!remoteTabs || remoteTotal == 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self showSyncMessage:@"这个文件里没有数据，可能是空文件或选错文件了。"];
+            });
+            return;
+        }
+        NSInteger localTotal = [self totalItemCountInTabs:self.tabs];
+        double localStamp = [self localUpdatedAt];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (localTotal == 0 || remoteStamp >= localStamp - 0.5) {
+                [self applyRemoteTabs:remoteTabs stamp:remoteStamp];
+                [self showSyncMessage:[NSString stringWithFormat:@"导入完成：%ld 个标签，%ld 条操作。", (long)remoteTabs.count, (long)remoteTotal]];
+            } else {
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"文件里的数据比较旧"
+                                                                               message:[NSString stringWithFormat:@"文件：%ld 个标签，%ld 条操作（%@）\n本机：%ld 条操作（%@）\n要用文件里的数据覆盖本机吗？", (long)remoteTabs.count, (long)remoteTotal, [self stampString:remoteStamp], (long)localTotal, [self stampString:localStamp]]
+                                                                        preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"用文件覆盖本机" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+                    [self applyRemoteTabs:remoteTabs stamp:remoteStamp];
+                    [self showSyncMessage:@"已按文件内容更新本机。"];
+                }]];
+                [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+                [self presentViewController:alert animated:YES completion:nil];
+            }
+        });
+    });
+}
+
+- (BOOL)resolveContainerURL:(NSURL **)outContainer fileURL:(NSURL **)outFile {
+    NSData *bookmark = [[NSUserDefaults standardUserDefaults] dataForKey:kSyncBookmarkKey];
+    if (!bookmark) { return NO; }
+    BOOL stale = NO;
+    NSError *error = nil;
+    NSURL *container = [NSURL URLByResolvingBookmarkData:bookmark
+                                                   options:0
+                                             relativeToURL:nil
+                                       bookmarkDataIsStale:&stale
+                                                     error:&error];
+    if (!container) {
+        self.lastBookmarkError = error;
+        return NO;
+    }
+    self.lastBookmarkError = nil;
+    if (stale) {
+        BOOL scoped = [container startAccessingSecurityScopedResource];
+        NSData *fresh = [container bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark
+                             includingResourceValuesForKeys:nil
+                                              relativeToURL:nil
+                                                      error:nil];
+        if (scoped) { [container stopAccessingSecurityScopedResource]; }
+        if (fresh) {
+            [[NSUserDefaults standardUserDefaults] setObject:fresh forKey:kSyncBookmarkKey];
+        }
+    }
+    BOOL folder = [[NSUserDefaults standardUserDefaults] boolForKey:kSyncIsFolderKey];
+    if (outContainer) { *outContainer = container; }
+    if (outFile) { *outFile = folder ? [container URLByAppendingPathComponent:kSyncFileName] : container; }
+    return YES;
+}
+
+- (NSMutableArray *)sanitizedTabsFromArray:(id)array {
+    if (![array isKindOfClass:[NSArray class]]) { return nil; }
+    NSMutableArray *tabs = [NSMutableArray array];
+    for (id tabEntry in (NSArray *)array) {
+        if (![tabEntry isKindOfClass:[NSDictionary class]]) { continue; }
+        NSString *name = [tabEntry[@"name"] isKindOfClass:[NSString class]] ? tabEntry[@"name"] : @"";
+        NSMutableArray *items = [NSMutableArray array];
+        if ([tabEntry[@"items"] isKindOfClass:[NSArray class]]) {
+            for (id entry in tabEntry[@"items"]) {
+                NSMutableDictionary *d = [self sanitizedItem:entry];
+                if (d) { [items addObject:d]; }
+            }
+        }
+        [tabs addObject:[self makeTabWithName:name items:items]];
+    }
+    return tabs.count > 0 ? tabs : nil;
+}
+
+- (NSData *)buildSyncData {
+    if ([self localUpdatedAt] <= 0) {
+        [[NSUserDefaults standardUserDefaults] setDouble:[[NSDate date] timeIntervalSince1970] forKey:kUpdatedAtKey];
+    }
+    double stamp = [self localUpdatedAt];
+    NSData *tabsData = [NSJSONSerialization dataWithJSONObject:self.tabs options:0 error:nil];
+    NSArray *tabsSnapshot = tabsData ? [NSJSONSerialization JSONObjectWithData:tabsData options:0 error:nil] : @[];
+    NSDictionary *payload = @{@"format": @3, @"updatedAt": @(stamp), @"tabs": tabsSnapshot ?: @[]};
+    return [NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingPrettyPrinted error:nil];
+}
+
+// runs on the sync queue
+- (void)writeSyncDataNow:(NSData *)data container:(NSURL *)container fileURL:(NSURL *)fileURL completion:(void (^)(BOOL ok))completion {
+    BOOL scoped = [container startAccessingSecurityScopedResource];
+    NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+    NSError *coordError = nil;
+    __block BOOL ok = NO;
+    // WritingForReplacing fails when the file does not exist yet;
+    // use plain coordinated writing in that case so the file gets created
+    BOOL fileExists = [[NSFileManager defaultManager] fileExistsAtPath:fileURL.path];
+    NSFileCoordinatorWritingOptions writeOptions = fileExists ? NSFileCoordinatorWritingForReplacing : 0;
+    [coordinator coordinateWritingItemAtURL:fileURL
+                                    options:writeOptions
+                                      error:&coordError
+                                 byAccessor:^(NSURL * _Nonnull newURL) {
+        NSError *writeError = nil;
+        ok = [data writeToURL:newURL options:NSDataWritingAtomic error:&writeError];
+    }];
+    if (scoped) { [container stopAccessingSecurityScopedResource]; }
+    if (completion) { dispatch_async(dispatch_get_main_queue(), ^{ completion(ok); }); }
+}
+
+- (void)pushSyncFileWithCompletion:(void (^)(BOOL ok))completion {
+    if (!self.syncQueue || ![self syncConfigured]) {
+        if (completion) { completion(NO); }
+        return;
+    }
+    NSData *data = [self buildSyncData];
+    if (!data) {
+        if (completion) { completion(NO); }
+        return;
+    }
+    dispatch_async(self.syncQueue, ^{
+        NSURL *container = nil;
+        NSURL *fileURL = nil;
+        if (![self resolveContainerURL:&container fileURL:&fileURL]) {
+            if (completion) { dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); }); }
+            return;
+        }
+        [self writeSyncDataNow:data container:container fileURL:fileURL completion:completion];
+    });
+}
+
+// push using an explicit URL (e.g. the one the document picker just handed us,
+// whose access is live right now and does not depend on any stored bookmark)
+- (void)pushSyncFileToContainer:(NSURL *)container fileURL:(NSURL *)fileURL completion:(void (^)(BOOL ok))completion {
+    if (!self.syncQueue) {
+        if (completion) { completion(NO); }
+        return;
+    }
+    NSData *data = [self buildSyncData];
+    if (!data) {
+        if (completion) { completion(NO); }
+        return;
+    }
+    dispatch_async(self.syncQueue, ^{
+        [self writeSyncDataNow:data container:container fileURL:fileURL completion:completion];
+    });
+}
+
+// result: 0 = no file / failed, 1 = remote applied, 2 = local is up to date or newer, 3 = still downloading from iCloud
+- (void)pullSyncWithCompletion:(void (^)(NSInteger result))completion {
+    if (!self.syncQueue || ![self syncConfigured]) {
+        if (completion) { completion(0); }
+        return;
+    }
+    dispatch_async(self.syncQueue, ^{
+        NSURL *container = nil;
+        NSURL *fileURL = nil;
+        if (![self resolveContainerURL:&container fileURL:&fileURL]) {
+            if (completion) { dispatch_async(dispatch_get_main_queue(), ^{ completion(0); }); }
+            return;
+        }
+        [self pullNowFromContainer:container fileURL:fileURL completion:completion];
+    });
+}
+
+// pull using an explicit URL (picker-granted, live access, no bookmark needed)
+- (void)pullFromContainer:(NSURL *)container fileURL:(NSURL *)fileURL completion:(void (^)(NSInteger result))completion {
+    if (!self.syncQueue) {
+        if (completion) { completion(0); }
+        return;
+    }
+    dispatch_async(self.syncQueue, ^{
+        [self pullNowFromContainer:container fileURL:fileURL completion:completion];
+    });
+}
+
+// runs on the sync queue
+- (void)pullNowFromContainer:(NSURL *)container fileURL:(NSURL *)fileURL completion:(void (^)(NSInteger result))completion {
+        BOOL scoped = [container startAccessingSecurityScopedResource];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        __block NSInteger result = 0;
+        if (![fm fileExistsAtPath:fileURL.path]) {
+            // iCloud placeholder: .FFmpegNotes.json.icloud in the same folder
+            NSString *placeholder = [fileURL.URLByDeletingLastPathComponent.path
+                stringByAppendingPathComponent:[@"." stringByAppendingString:[kSyncFileName stringByAppendingString:@".icloud"]]];
+            if ([fm fileExistsAtPath:placeholder]) {
+                [fm startDownloadingUbiquitousItemAtURL:fileURL error:nil];
+                result = 3;
+            }
+            if (scoped) { [container stopAccessingSecurityScopedResource]; }
+            if (completion) { dispatch_async(dispatch_get_main_queue(), ^{ completion(result); }); }
+            return;
+        }
+        [fm startDownloadingUbiquitousItemAtURL:fileURL error:nil];
+        NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        NSError *coordError = nil;
+        __block NSData *data = nil;
+        [coordinator coordinateReadingItemAtURL:fileURL
+                                        options:0
+                                          error:&coordError
+                                     byAccessor:^(NSURL * _Nonnull newURL) {
+            data = [NSData dataWithContentsOfURL:newURL];
+        }];
+        if (scoped) { [container stopAccessingSecurityScopedResource]; }
+
+        if (data) {
+            NSDictionary *payload = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([payload isKindOfClass:[NSDictionary class]]) {
+                double remoteStamp = [payload[@"updatedAt"] doubleValue];
+                NSMutableArray *remoteTabs = [self sanitizedTabsFromArray:payload[@"tabs"]];
+                NSInteger remoteTotal = remoteTabs ? [self totalItemCountInTabs:remoteTabs] : 0;
+                NSInteger localTotal = [self totalItemCountInTabs:self.tabs];
+                BOOL stampNewer = remoteStamp > [self localUpdatedAt] + 0.5;
+                // safety rules that outrank the clock:
+                // - an empty local side always takes a non-empty remote (fresh install)
+                // - an empty remote never wipes a non-empty local side
+                BOOL shouldApply = remoteTabs && (stampNewer || (localTotal == 0 && remoteTotal > 0))
+                                   && !(remoteTotal == 0 && localTotal > 0);
+                if (shouldApply) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        self.applyingRemote = YES;
+                        self.tabs = remoteTabs;
+                        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+                        [defaults setObject:self.tabs forKey:kStoreKeyV3];
+                        [defaults setDouble:remoteStamp forKey:kUpdatedAtKey];
+                        self.applyingRemote = NO;
+                        if (self.tab >= (NSInteger)self.tabs.count) {
+                            self.tab = (NSInteger)self.tabs.count - 1;
+                        }
+                        [self saveLastTab];
+                        [self rebuildTabs];
+                        [self rebuildCards];
+                    });
+                    result = 1;
+                } else {
+                    result = 2;
+                }
+            }
+        }
+        if (completion) { dispatch_async(dispatch_get_main_queue(), ^{ completion(result); }); }
+}
+
+- (void)manualSync {
+    [self runSyncDiagnosticForce:NO];
+}
+
+- (NSString *)stampString:(double)stamp {
+    if (stamp <= 0) { return @"无"; }
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.dateFormat = @"MM-dd HH:mm:ss";
+    return [fmt stringFromDate:[NSDate dateWithTimeIntervalSince1970:stamp]];
+}
+
+// step-by-step sync check that reports exactly which step fails;
+// with force=YES it applies the file's contents to this device regardless of timestamps
+- (void)runSyncDiagnosticForce:(BOOL)force {
+    if (![self syncConfigured]) {
+        [self showSyncMessage:@"同步还没开启。"];
+        return;
+    }
+    NSData *payload = [self currentSyncPayloadData];
+    dispatch_async(self.syncQueue, ^{
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        NSURL *container = nil;
+        NSURL *fileURL = nil;
+        if (![self resolveContainerURL:&container fileURL:&fileURL]) {
+            [lines addObject:[NSString stringWithFormat:@"书签解析：失败（%@）", self.lastBookmarkError.localizedDescription ?: @"之前选的位置已失效"]];
+            [lines addObject:@"结论：点「重新选择已有同步文件」或「重新新建同步文件」。"];
+            NSString *report = [lines componentsJoinedByString:@"\n"];
+            dispatch_async(dispatch_get_main_queue(), ^{ [self showSyncMessage:report]; });
+            return;
+        }
+        BOOL isFolder = [[NSUserDefaults standardUserDefaults] boolForKey:kSyncIsFolderKey];
+        [lines addObject:@"书签解析：成功"];
+        [lines addObject:isFolder ? [NSString stringWithFormat:@"指向：某个文件夹里的 %@", kSyncFileName]
+                                  : [NSString stringWithFormat:@"指向：文件 %@", fileURL.lastPathComponent ?: @""]];
+
+        BOOL scoped = [container startAccessingSecurityScopedResource];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        BOOL exists = [fm fileExistsAtPath:fileURL.path];
+        NSString *placeholderPath = [fileURL.URLByDeletingLastPathComponent.path
+            stringByAppendingPathComponent:[@"." stringByAppendingString:[kSyncFileName stringByAppendingString:@".icloud"]]];
+        BOOL hasPlaceholder = [fm fileExistsAtPath:placeholderPath];
+        [lines addObject:exists ? @"文件存在：是" : (hasPlaceholder ? @"文件存在：还没下载到本机" : @"文件存在：否")];
